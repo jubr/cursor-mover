@@ -105,6 +105,15 @@ def main(argv: list[str] | None = None) -> int:
         copy_cmd.add_argument("--src", type=Path, required=True, help="Source folder.")
         copy_cmd.add_argument("--dst", type=Path, required=True, help="Destination folder.")
         copy_cmd.add_argument(
+            "--dst-use-verbatim",
+            action="store_true",
+            help=(
+                "Use --dst as the final folder even when its name differs from --src. "
+                "Without this flag, a differently named --dst is a container and the "
+                "copy lands in --dst/<src name>."
+            ),
+        )
+        copy_cmd.add_argument(
             "--overwrite-dst",
             action=argparse.BooleanOptionalAction,
             default=None,
@@ -144,6 +153,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         move_cmd.add_argument("--src", type=Path, required=True, help="Source folder.")
         move_cmd.add_argument("--dst", type=Path, required=True, help="Destination folder.")
+        move_cmd.add_argument(
+            "--dst-use-verbatim",
+            action="store_true",
+            help=(
+                "Use --dst as the final folder even when its name differs from --src. "
+                "Without this flag, a differently named --dst is a container and the "
+                "move lands in --dst/<src name>."
+            ),
+        )
         move_cmd.add_argument(
             "--overwrite-dst",
             action=argparse.BooleanOptionalAction,
@@ -325,6 +343,7 @@ def main(argv: list[str] | None = None) -> int:
                     cursor_user_dir=cursor_user_dir,
                     src=args.src,
                     dst=args.dst,
+                    dst_use_verbatim=args.dst_use_verbatim,
                     overwrite_dst=args.overwrite_dst,
                     overwrite_workspace_storage=args.overwrite_workspace_storage,
                     merge_workspace_storage=args.merge_workspace_storage,
@@ -337,6 +356,7 @@ def main(argv: list[str] | None = None) -> int:
                     cursor_user_dir=cursor_user_dir,
                     src=args.src,
                     dst=args.dst,
+                    dst_use_verbatim=args.dst_use_verbatim,
                     overwrite_dst=args.overwrite_dst,
                     overwrite_workspace_storage=args.overwrite_workspace_storage,
                     merge_workspace_storage=args.merge_workspace_storage,
@@ -2569,6 +2589,7 @@ def _cmd_copy_mode_c(
     cursor_user_dir: Path,
     src: Path,
     dst: Path,
+    dst_use_verbatim: bool,
     overwrite_dst: bool | None,
     overwrite_workspace_storage: bool | None,
     merge_workspace_storage: bool,
@@ -2577,7 +2598,11 @@ def _cmd_copy_mode_c(
 ) -> None:
     src = _normalize_workspace_path(src, role="Source", must_exist=True)
     dst_input = _normalize_workspace_path(dst, role="Destination", must_exist=False)
-    dst_container, dst = _resolve_destination_folder(src=src, dst_input=dst_input)
+    dst_container, dst = _resolve_destination_folder(
+        src=src,
+        dst_input=dst_input,
+        dst_use_verbatim=dst_use_verbatim,
+    )
     if dst_container != dst and not dst_container.exists():
         dst_container.mkdir(parents=True, exist_ok=True)
     if dst == src:
@@ -2662,6 +2687,7 @@ def _cmd_move_mode_c(
     cursor_user_dir: Path,
     src: Path,
     dst: Path,
+    dst_use_verbatim: bool,
     overwrite_dst: bool | None,
     overwrite_workspace_storage: bool | None,
     merge_workspace_storage: bool,
@@ -2670,7 +2696,11 @@ def _cmd_move_mode_c(
 ) -> None:
     src = _normalize_workspace_path(src, role="Source", must_exist=True)
     dst_input = _normalize_workspace_path(dst, role="Destination", must_exist=False)
-    dst_container, dst = _resolve_destination_folder(src=src, dst_input=dst_input)
+    dst_container, dst = _resolve_destination_folder(
+        src=src,
+        dst_input=dst_input,
+        dst_use_verbatim=dst_use_verbatim,
+    )
     if dst_container != dst and not dst_container.exists():
         dst_container.mkdir(parents=True, exist_ok=True)
     if dst == src:
@@ -3032,6 +3062,8 @@ def _tui_config_to_argv(cfg) -> list[str]:
         return argv
 
     argv += ["--src", str(cfg.src), "--dst", str(cfg.dst)]
+    if cfg.dst_use_verbatim:
+        argv.append("--dst-use-verbatim")
     argv.append("--overwrite-dst" if cfg.overwrite_dst else "--no-overwrite-dst")
     if cfg.merge_workspace_storage:
         argv.append("--merge-workspace-storage")
@@ -3070,16 +3102,24 @@ def _normalize_workspace_path(path: Path, *, role: str, must_exist: bool) -> Pat
     return path
 
 
-def _resolve_destination_folder(*, src: Path, dst_input: Path) -> tuple[Path, Path]:
+def _resolve_destination_folder(
+    *,
+    src: Path,
+    dst_input: Path,
+    dst_use_verbatim: bool = False,
+) -> tuple[Path, Path]:
     """Resolves destination folder semantics.
 
+    Returns `(container, final_folder)`. Caller creates `container` when missing.
+
     Rules:
-      - If dst name differs from src name, dst is treated as a *container* and we
-        create/use dst/src_name.
-      - If dst name equals src name, dst is treated as the final folder.
+      - With `dst_use_verbatim`, `--dst` is always the final folder.
+      - Otherwise, if the destination name differs from the source name (or is
+        empty), `--dst` is a container and the final folder is `--dst/<src name>`.
+      - If the destination name equals the source name, `--dst` is the final folder.
     """
     src_name = src.name
-    if not dst_input.name or dst_input.name != src_name:
-        return dst_input, dst_input / src_name
-    return dst_input.parent, dst_input
+    if dst_use_verbatim or (dst_input.name and dst_input.name == src_name):
+        return dst_input.parent, dst_input
+    return dst_input, dst_input / src_name
 

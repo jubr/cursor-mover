@@ -19,6 +19,7 @@ class TuiRunConfig:
     overwrite_workspace_storage: bool
     merge_workspace_storage: bool
     unsafe_db: bool
+    dst_use_verbatim: bool
     assume_yes: bool
     delete_sources: bool
     doctor_all: bool
@@ -69,6 +70,7 @@ def run_tui() -> TuiRunConfig | None:
                 overwrite_workspace_storage=False,
                 merge_workspace_storage=False,
                 unsafe_db=False,
+                dst_use_verbatim=False,
                 assume_yes=False,
                 delete_sources=False,
                 doctor_all=False,
@@ -97,6 +99,7 @@ def run_tui() -> TuiRunConfig | None:
             overwrite_workspace_storage=False,
             merge_workspace_storage=False,
             unsafe_db=False,
+            dst_use_verbatim=False,
             assume_yes=assume_yes,
             delete_sources=False,
             doctor_all=True,
@@ -120,6 +123,7 @@ def run_tui() -> TuiRunConfig | None:
             overwrite_workspace_storage=False,
             merge_workspace_storage=False,
             unsafe_db=False,
+            dst_use_verbatim=False,
             assume_yes=assume_yes,
             delete_sources=delete_sources,
             doctor_all=False,
@@ -132,6 +136,10 @@ def run_tui() -> TuiRunConfig | None:
     dst_raw = prompt_text("Destination folder")
 
     overwrite_dst = prompt_yes_no("Overwrite destination folder if it exists?", default=False)
+    dst_use_verbatim = prompt_yes_no(
+        "Use destination path as-is, even if the folder name differs from source? (--dst-use-verbatim)",
+        default=False,
+    )
     ws_action = prompt_choice(
         "If destination workspaceStorage/<id> already exists, what should happen?",
         {
@@ -151,6 +159,7 @@ def run_tui() -> TuiRunConfig | None:
         src=Path(src_raw).resolve(),
         dst=Path(dst_raw).resolve(),
         overwrite_dst=overwrite_dst,
+        dst_use_verbatim=dst_use_verbatim,
         overwrite_workspace_storage=ws_action == "o",
         merge_workspace_storage=ws_action == "m",
         unsafe_db=unsafe_db,
