@@ -1,0 +1,82 @@
+# Spec Delta
+
+## Purpose
+
+Places a workspace's Agents-window chats on the folder that copy or move produces, bound to the workspace id Cursor opens for that folder.
+
+## ADDED Requirements
+
+### Requirement: Copy duplicates agents onto the destination
+On copy, the tool MUST leave each source agent bound to the source workspace and MUST add a separate agent on the destination workspace for every source agent, including subagents. The destination agent MUST keep the source name and message bodies. The destination composer id MUST differ from the source composer id.
+
+#### Scenario: source chat remains and destination gains a copy
+- **WHEN** copy finishes for a workspace that has an agent chat
+- **THEN** the source workspace still lists the original composer id
+- **AND** the destination workspace lists an agent with the same name and the same message bodies
+- **AND** the destination composer id is not the source composer id
+
+#### Scenario: subagent parent is remapped
+- **WHEN** a source agent is a subagent of another source agent
+- **THEN** the destination subagent's parent composer id is the destination id of that parent
+- **AND** the source subagent still points at the source parent
+
+#### Scenario: workspace has no agents
+- **WHEN** the source workspace has no agent headers
+- **THEN** copy still transfers workspace storage
+- **AND** the destination workspace has no migrated agents
+
+### Requirement: Move retargets agents onto the destination
+On move, the tool MUST bind each source agent to the destination workspace and MUST keep the composer id and message bodies.
+
+#### Scenario: headers follow the destination
+- **WHEN** move finishes
+- **THEN** each agent that was bound to the source workspace id is bound to the destination workspace id and destination folder URI
+- **AND** composer ids are unchanged
+- **AND** message bodies remain readable under those composer ids
+
+### Requirement: Agents bind to the workspace id Cursor opens
+Migrated agents MUST be bound to the workspace id Cursor computes for the destination folder after that folder is in its final location.
+
+#### Scenario: birthtime fraction rounds up
+- **WHEN** the destination birthtime fractional millisecond is greater than or equal to 0.5
+- **THEN** migrated agent headers use the rounded-millisecond workspace id
+- **AND** that id is the workspace id Cursor opens for the destination folder
+
+### Requirement: Existing destination workspace receives agents
+When the destination workspace storage entry already exists, the tool MUST still bind the migrated agents to that existing workspace id.
+
+#### Scenario: folder was opened before the transfer
+- **WHEN** Cursor has already created the destination workspace storage entry
+- **THEN** the transfer binds the source agents to that entry's workspace id
+- **AND** the destination Agents list includes those chats
+
+### Requirement: Structured folder paths follow the destination
+The tool MUST rewrite source-folder file URIs and folder paths in migrated agent records so they point at the destination folder. The tool MUST leave message text and opaque blobs unchanged. On copy, the source records MUST stay unchanged.
+
+#### Scenario: file URI moves with the copy
+- **WHEN** a migrated agent record contains a file URI under the source folder
+- **THEN** the destination record uses the same relative path under the destination folder
+- **AND** the source record still uses the source folder
+
+### Requirement: Destination focus ids exist on the destination
+The destination workspace MUST record selected and last-focused composer ids that belong to the destination workspace after the transfer.
+
+#### Scenario: copy mints new composer ids
+- **WHEN** copy assigns new composer ids
+- **THEN** the destination selected and last-focused composer ids are destination ids
+- **AND** they are not the source composer ids
+
+### Requirement: Locked global database blocks migration
+The tool MUST abort agent migration before it writes global agent rows when the global database, its WAL, or its SHM is locked. The tool MUST continue only when the operator sets the existing unsafe database override.
+
+#### Scenario: global database is locked
+- **WHEN** the global database is locked and the unsafe override is off
+- **THEN** copy or move fails before it changes global agent rows
+- **AND** the destination agent list is unchanged
+
+### Requirement: Global row backup precedes writes
+The tool MUST record a row-level backup of each global agent row it inserts or replaces before it writes that row. The backup MUST include the previous value, or a marker that the row was absent. The tool MUST NOT copy the entire global database as that backup.
+
+#### Scenario: replace keeps the previous value
+- **WHEN** a global agent row is replaced
+- **THEN** a backup of the previous row exists before the replacement is committed

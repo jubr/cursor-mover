@@ -1,0 +1,31 @@
+# Tasks
+
+## 1. Workspace id salt
+
+- [ ] 1.1 Add a pure birthtime-salt helper: macOS rounds half up with `int(seconds * 1000 + 0.5)`, Windows truncates toward zero, Linux still uses the inode. Verify `.venv/bin/python -m unittest` covers fractional milliseconds `0.2725666` (rounds up) and `0.033` (same millisecond), plus Windows truncation. Install deps only into `.venv` (`./run.sh --help`, or `mise x -- python` when Mise provides the venv). Do not install into the system Python.
+
+- [ ] 1.2 Use that helper from `compute_folder_workspace_id` and verify the workspace-id unit tests pass under `.venv/bin/python -m unittest`, including the existing Windows path-normalization test when it runs.
+
+## 2. Global agent migration
+
+- [ ] 2.1 Add `cursor_mover/agent_history.py` copy: new composer ids, duplicate `composerHeaders` / `composerData:` / `bubbleId:` rows, remap subagent parent ids, rewrite structured source paths to the destination, leave source rows and opaque blobs unchanged. Verify temp-sqlite tests for a named chat, a subagent parent remap, an empty workspace, and a file URI under the source folder.
+
+- [ ] 2.2 Add move in the same module: keep composer ids, retarget `workspaceId` and `workspaceIdentifier` to the destination folder. Verify a temp-sqlite test that message keys stay put and the header workspace id changes.
+
+- [ ] 2.3 Lock-check `globalStorage/state.vscdb` plus WAL/SHM and write `state.vscdb.agent-backup-<timestamp>.jsonl` before the write transaction. Honor the existing unsafe lock override. Verify a test that a locked DB aborts with global rows unchanged, and a test that a replaced row is in the sidecar before commit.
+
+- [ ] 2.4 Rewrite destination `selectedComposerIds` and `lastFocusedComposerIds` through the copy id map, keeping ids that are not in the map. Verify a temp workspace-DB test for a copy that mints new ids and for a destination that already has its own composer id.
+
+## 3. copy and move wiring
+
+- [ ] 3.1 Call agent migration at the end of copy and move, after the destination folder exists and its workspace id is computed, for both a new storage directory and an existing one (merge and overwrite). Verify a temp-directory test that a birthtime fraction at or above 0.5 stores agent headers on the rounded-millisecond workspace id, and that an already-existing destination storage id still receives the agents.
+
+- [ ] 3.2 Document the macOS `birthtime.getTime()` salt and the global agent index in README "What exactly happens". Verify that section states both facts.
+
+## 4. Full check
+
+- [ ] 4.1 Run the full suite with `.venv/bin/python -m unittest -v` and verify every test passes.
+
+## Workflow follow-up
+
+- Implement with `vw-spec-iterate` after this proposal is accepted. Do not archive in the proposal commit.
