@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -32,6 +34,21 @@ WHERE workspaceId = ?
 """
 
 
+_SLUG_NON_ALNUM = re.compile(r"[^A-Za-z0-9]+")
+
+
+def project_slug(fs_path: str) -> str:
+    """Builds the Cursor project-directory slug for a workspace path.
+
+    Args:
+        fs_path: Filesystem path string, same form used for the workspace id.
+
+    Returns:
+        Path with each non-alphanumeric run replaced by one hyphen, ends trimmed.
+    """
+    return _SLUG_NON_ALNUM.sub("-", fs_path).strip("-")
+
+
 @dataclass(frozen=True, slots=True)
 class AgentMigrationResult:
     """Outcome of one agent-history transfer."""
@@ -51,6 +68,8 @@ def copy_agent_history(
     unsafe_db: bool = False,
     new_composer_id: Callable[[], str] | None = None,
     workspace_db: Path | None = None,
+    projects_root: Path | None = None,
+    include_transcripts: bool = True,
 ) -> AgentMigrationResult:
     """Duplicates source-workspace agents onto the destination workspace.
 
@@ -63,6 +82,8 @@ def copy_agent_history(
         unsafe_db: Skip the global database lock check.
         new_composer_id: Supplies destination composer ids. Default is uuid4.
         workspace_db: Destination workspace `state.vscdb` whose focus ids are remapped.
+        projects_root: Directory that holds `~/.cursor/projects` slugs. Skip transcripts when omitted.
+        include_transcripts: Duplicate `agent-transcripts` when `projects_root` is set.
 
     Returns:
         Id map and backup location. Source rows are left in place.
@@ -77,6 +98,8 @@ def copy_agent_history(
         unsafe_db=unsafe_db,
         new_composer_id=new_composer_id or (lambda: str(uuid.uuid4())),
         workspace_db=workspace_db,
+        projects_root=projects_root,
+        include_transcripts=include_transcripts,
     )
 
 
@@ -89,6 +112,8 @@ def move_agent_history(
     dst_folder: Path,
     unsafe_db: bool = False,
     workspace_db: Path | None = None,
+    projects_root: Path | None = None,
+    include_transcripts: bool = True,
 ) -> AgentMigrationResult:
     """Retargets source-workspace agents onto the destination workspace.
 
@@ -100,6 +125,8 @@ def move_agent_history(
         dst_folder: Destination workspace folder.
         unsafe_db: Skip the global database lock check.
         workspace_db: Destination workspace `state.vscdb` whose focus ids are remapped.
+        projects_root: Directory that holds `~/.cursor/projects` slugs. Skip transcripts when omitted.
+        include_transcripts: Relocate `agent-transcripts` when `projects_root` is set.
 
     Returns:
         Identity id map and backup location. Composer ids stay the same.
@@ -114,6 +141,8 @@ def move_agent_history(
         unsafe_db=unsafe_db,
         new_composer_id=lambda: "",
         workspace_db=workspace_db,
+        projects_root=projects_root,
+        include_transcripts=include_transcripts,
     )
 
 
@@ -128,6 +157,8 @@ def _transfer(
     unsafe_db: bool,
     new_composer_id: Callable[[], str],
     workspace_db: Path | None,
+    projects_root: Path | None,
+    include_transcripts: bool,
 ) -> AgentMigrationResult:
     global_db = global_db.resolve()
     if not unsafe_db:
@@ -139,39 +170,109 @@ def _transfer(
             ]
         )
 
+    id_map: dict[str, str] = {}
+    backup_path: Path | None = None
     con = sqlite3.connect(global_db.as_posix())
     con.row_factory = sqlite3.Row
     try:
         headers = list(con.execute(_HEADER_SELECT, (src_workspace_id,)))
-        if not headers:
-            return AgentMigrationResult(id_map={}, backup_path=None, header_count=0)
+        if headers:
+            if mode == "copy":
+                id_map = {str(row["composerId"]): new_composer_id() for row in headers}
+            else:
+                id_map = {str(row["composerId"]): str(row["composerId"]) for row in headers}
 
-        if mode == "copy":
-            id_map = {str(row["composerId"]): new_composer_id() for row in headers}
-        else:
-            id_map = {str(row["composerId"]): str(row["composerId"]) for row in headers}
-
-        bodies = _load_bodies(con, list(id_map))
-        header_writes, disk_writes = _plan_writes(
-            mode=mode,
-            headers=headers,
-            bodies=bodies,
-            id_map=id_map,
-            src_workspace_id=src_workspace_id,
-            dst_workspace_id=dst_workspace_id,
-            src_folder=src_folder,
-            dst_folder=dst_folder,
-        )
-        backup_path = _write_backup(con, global_db, header_writes, disk_writes)
-        _apply_writes(con, mode=mode, header_writes=header_writes, disk_writes=disk_writes)
-        con.commit()
+            bodies = _load_bodies(con, list(id_map))
+            header_writes, disk_writes = _plan_writes(
+                mode=mode,
+                headers=headers,
+                bodies=bodies,
+                id_map=id_map,
+                src_workspace_id=src_workspace_id,
+                dst_workspace_id=dst_workspace_id,
+                src_folder=src_folder,
+                dst_folder=dst_folder,
+            )
+            backup_path = _write_backup(con, global_db, header_writes, disk_writes)
+            _apply_writes(con, mode=mode, header_writes=header_writes, disk_writes=disk_writes)
+            con.commit()
     finally:
         con.close()
 
+    if include_transcripts and projects_root is not None:
+        transfer_agent_transcripts(
+            projects_root=projects_root,
+            src_folder=src_folder,
+            dst_folder=dst_folder,
+            id_map=id_map,
+            mode=mode,
+        )
     if workspace_db is not None:
         _rewrite_focus(workspace_db, id_map)
 
     return AgentMigrationResult(id_map=id_map, backup_path=backup_path, header_count=len(id_map))
+
+
+def transfer_agent_transcripts(
+    *,
+    projects_root: Path,
+    src_folder: Path,
+    dst_folder: Path,
+    id_map: dict[str, str],
+    mode: str,
+) -> None:
+    """Copies or moves `agent-transcripts` children between project slugs.
+
+    Args:
+        projects_root: Stand-in for `~/.cursor/projects`.
+        src_folder: Source workspace folder.
+        dst_folder: Destination workspace folder.
+        id_map: Source composer id to destination composer id.
+        mode: `copy` duplicates children. `move` relocates them.
+    """
+    src_root = projects_root / project_slug(src_folder.as_posix()) / "agent-transcripts"
+    if not src_root.is_dir():
+        return
+    dst_root = projects_root / project_slug(dst_folder.as_posix()) / "agent-transcripts"
+    dst_root.mkdir(parents=True, exist_ok=True)
+    for child in src_root.iterdir():
+        dest_name = _transcript_child_name(child.name, id_map)
+        target = dst_root / dest_name
+        if target.exists():
+            continue
+        if mode == "copy":
+            if child.is_dir():
+                shutil.copytree(child, target)
+            else:
+                shutil.copy2(child, target)
+        else:
+            shutil.move(child.as_posix(), target.as_posix())
+        _rename_same_named_jsonl(target, child.name, dest_name)
+
+
+def _transcript_child_name(name: str, id_map: dict[str, str]) -> str:
+    if name in id_map:
+        return id_map[name]
+    suffix = ".jsonl"
+    if name.endswith(suffix):
+        mapped = id_map.get(name[: -len(suffix)])
+        if mapped is not None:
+            return mapped + suffix
+    return name
+
+
+def _rename_same_named_jsonl(target: Path, source_name: str, dest_name: str) -> None:
+    if not target.is_dir():
+        return
+    suffix = ".jsonl"
+    source_stem = source_name[: -len(suffix)] if source_name.endswith(suffix) else source_name
+    dest_stem = dest_name[: -len(suffix)] if dest_name.endswith(suffix) else dest_name
+    if source_stem == dest_stem:
+        return
+    old = target / f"{source_stem}.jsonl"
+    new = target / f"{dest_stem}.jsonl"
+    if old.is_file() and not new.exists():
+        old.rename(new)
 
 
 def _rewrite_focus(workspace_db: Path, id_map: dict[str, str]) -> None:

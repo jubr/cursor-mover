@@ -11,7 +11,7 @@ import textwrap
 import unittest
 from pathlib import Path
 
-from cursor_mover.agent_history import copy_agent_history, move_agent_history
+from cursor_mover.agent_history import copy_agent_history, move_agent_history, project_slug
 from cursor_mover.locks import WorkspaceStorageLockedError
 
 
@@ -67,8 +67,8 @@ def _insert_header(
                 10,
                 20,
                 0,
-                0,
                 is_subagent,
+                0,
                 0,
                 json.dumps(value),
                 None,
@@ -396,6 +396,140 @@ class MoveAgentHistoryTest(unittest.TestCase):
             self.assertFalse(header["absent"])
             self.assertIn("before", header["value"])
             self.assertEqual(json.loads(_headers(db)[0]["value"])["workspaceIdentifier"]["id"], "dst-ws")
+
+
+class TranscriptCopyTest(unittest.TestCase):
+    def test_copy_duplicates_transcript_under_new_composer_id(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            projects = tmp / "projects"
+            global_db = tmp / "state.vscdb"
+            _init_global_db(global_db)
+            src = Path("/src/proj")
+            dst = Path("/dst/proj")
+            old = "11111111-1111-1111-1111-111111111111"
+            new = "22222222-2222-2222-2222-222222222222"
+            _insert_header(
+                global_db,
+                composer_id=old,
+                workspace_id="src-ws",
+                value={"composerId": old, "name": "n", "workspaceIdentifier": {"id": "src-ws"}},
+            )
+            src_child = projects / project_slug(src.as_posix()) / "agent-transcripts" / old
+            src_child.mkdir(parents=True)
+            body = '{"text":"/src/proj"}\n'
+            (src_child / f"{old}.jsonl").write_text(body, encoding="utf-8")
+            (src_child / "note.txt").write_text("keep", encoding="utf-8")
+            copy_agent_history(
+                global_db=global_db,
+                src_workspace_id="src-ws",
+                dst_workspace_id="dst-ws",
+                src_folder=src,
+                dst_folder=dst,
+                projects_root=projects,
+                include_transcripts=True,
+                new_composer_id=lambda: new,
+            )
+            dest_child = projects / project_slug(dst.as_posix()) / "agent-transcripts" / new
+            self.assertEqual((dest_child / f"{new}.jsonl").read_text(encoding="utf-8"), body)
+            self.assertEqual((dest_child / "note.txt").read_text(encoding="utf-8"), "keep")
+            self.assertEqual((src_child / f"{old}.jsonl").read_text(encoding="utf-8"), body)
+
+    def test_move_relocates_transcript_and_keeps_composer_id(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            projects = tmp / "projects"
+            global_db = tmp / "state.vscdb"
+            _init_global_db(global_db)
+            src = Path("/src/proj")
+            dst = Path("/dst/proj")
+            composer_id = "11111111-1111-1111-1111-111111111111"
+            _insert_header(
+                global_db,
+                composer_id=composer_id,
+                workspace_id="src-ws",
+                value={"composerId": composer_id, "name": "n", "workspaceIdentifier": {"id": "src-ws"}},
+            )
+            src_child = projects / project_slug(src.as_posix()) / "agent-transcripts" / composer_id
+            src_child.mkdir(parents=True)
+            (src_child / f"{composer_id}.jsonl").write_text("body\n", encoding="utf-8")
+            move_agent_history(
+                global_db=global_db,
+                src_workspace_id="src-ws",
+                dst_workspace_id="dst-ws",
+                src_folder=src,
+                dst_folder=dst,
+                projects_root=projects,
+                include_transcripts=True,
+            )
+            dest_child = projects / project_slug(dst.as_posix()) / "agent-transcripts" / composer_id
+            self.assertEqual((dest_child / f"{composer_id}.jsonl").read_text(encoding="utf-8"), "body\n")
+            self.assertFalse(src_child.exists())
+
+    def test_missing_transcript_directory_still_copies_headers(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            global_db = tmp / "state.vscdb"
+            _init_global_db(global_db)
+            old = "11111111-1111-1111-1111-111111111111"
+            _insert_header(
+                global_db,
+                composer_id=old,
+                workspace_id="src-ws",
+                value={"composerId": old, "name": "n", "workspaceIdentifier": {"id": "src-ws"}},
+            )
+            result = copy_agent_history(
+                global_db=global_db,
+                src_workspace_id="src-ws",
+                dst_workspace_id="dst-ws",
+                src_folder=Path("/src/proj"),
+                dst_folder=Path("/dst/proj"),
+                projects_root=tmp / "projects",
+                include_transcripts=True,
+                new_composer_id=lambda: "22222222-2222-2222-2222-222222222222",
+            )
+            self.assertEqual(result.header_count, 1)
+            self.assertFalse((tmp / "projects").exists())
+
+    def test_existing_dest_child_is_left_and_move_keeps_source(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            projects = tmp / "projects"
+            global_db = tmp / "state.vscdb"
+            _init_global_db(global_db)
+            src = Path("/src/proj")
+            dst = Path("/dst/proj")
+            composer_id = "11111111-1111-1111-1111-111111111111"
+            _insert_header(
+                global_db,
+                composer_id=composer_id,
+                workspace_id="src-ws",
+                value={"composerId": composer_id, "name": "n", "workspaceIdentifier": {"id": "src-ws"}},
+            )
+            src_child = projects / project_slug(src.as_posix()) / "agent-transcripts" / composer_id
+            dest_child = projects / project_slug(dst.as_posix()) / "agent-transcripts" / composer_id
+            src_child.mkdir(parents=True)
+            dest_child.mkdir(parents=True)
+            (src_child / "body.txt").write_text("source", encoding="utf-8")
+            (dest_child / "body.txt").write_text("dest", encoding="utf-8")
+            move_agent_history(
+                global_db=global_db,
+                src_workspace_id="src-ws",
+                dst_workspace_id="dst-ws",
+                src_folder=src,
+                dst_folder=dst,
+                projects_root=projects,
+            )
+            self.assertEqual((dest_child / "body.txt").read_text(encoding="utf-8"), "dest")
+            self.assertEqual((src_child / "body.txt").read_text(encoding="utf-8"), "source")
+
+
+class ProjectSlugTest(unittest.TestCase):
+    def test_collapses_non_alphanumerics(self) -> None:
+        self.assertEqual(
+            project_slug("/Users/1000060011/jb/priv/pptx-editor-mcp"),
+            "Users-1000060011-jb-priv-pptx-editor-mcp",
+        )
 
 
 class FocusIdTest(unittest.TestCase):
