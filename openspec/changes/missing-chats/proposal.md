@@ -18,6 +18,7 @@ Observed on `pptx-editor-mcp` → `pptx-editor-mcp-copy` (2026-12-09). Node `bir
 - Destination workspace `selectedComposerIds` and `lastFocusedComposerIds` follow the destination composer ids.
 - An existing destination `workspaceStorage/<id>` (the folder was already opened in Cursor) still receives the agent migration, including the current merge path.
 - Global DB writes lock-check first and save a row-level backup of every global row they insert or replace. They do not copy the whole global DB.
+- `copy` duplicates `~/.cursor/projects/<slug>/agent-transcripts` onto the destination project slug. `move` moves that directory. Composer-id directories follow the same id map as the global rows. `--no-agent-transcripts` on `copy` and `move` skips that filesystem transfer. Default is to transfer.
 
 ## Capabilities
 
@@ -35,5 +36,6 @@ Observed on `pptx-editor-mcp` → `pptx-editor-mcp-copy` (2026-12-09). Node `bir
 - `cursor_mover/workspace_id.py` and its tests.
 - `copy` / `move` in `cursor_mover/cli.py`, plus a global-DB helper beside `cursor_mover/merge.py`.
 - `globalStorage/state.vscdb` (`composerHeaders`, `cursorDiskKV`) becomes part of copy/move. Cursor must be closed, same lock rule as the workspace `state.vscdb`.
-- README "What exactly happens" documents the global agent index.
-- Out of scope: `~/.cursor/projects/<slug>/agent-transcripts` (side log; Agents-window bodies are the global `bubbleId` rows), multi-root `.code-workspace` files, and automatic repair of clones already written under the truncated id.
+- `~/.cursor/projects/<slug>/agent-transcripts` is copied or moved with the workspace. `<slug>` is the workspace path with every non-alphanumeric run collapsed to a single `-`, then trimmed.
+- README "What exactly happens" documents the global agent index, the transcript directory, and `--no-agent-transcripts`.
+- Out of scope: multi-root `.code-workspace` files, automatic repair of clones already written under the truncated id, and the rest of `~/.cursor/projects/<slug>` (`mcps`, `terminals`, `canvases`).

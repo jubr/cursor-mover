@@ -16,15 +16,23 @@
 
 - [ ] 2.4 Rewrite destination `selectedComposerIds` and `lastFocusedComposerIds` through the copy id map, keeping ids that are not in the map. Verify a temp workspace-DB test for a copy that mints new ids and for a destination that already has its own composer id.
 
-## 3. copy and move wiring
+## 3. Agent transcripts
 
-- [ ] 3.1 Call agent migration at the end of copy and move, after the destination folder exists and its workspace id is computed, for both a new storage directory and an existing one (merge and overwrite). Verify a temp-directory test that a birthtime fraction at or above 0.5 stores agent headers on the rounded-millisecond workspace id, and that an already-existing destination storage id still receives the agents.
+- [ ] 3.1 Add the project slug helper (`[^A-Za-z0-9]+` → `-`, trim) and verify a unit test that `/Users/1000060011/jb/priv/pptx-editor-mcp` becomes `Users-1000060011-jb-priv-pptx-editor-mcp`.
 
-- [ ] 3.2 Document the macOS `birthtime.getTime()` salt and the global agent index in README "What exactly happens". Verify that section states both facts.
+- [ ] 3.2 On copy, duplicate `~/.cursor/projects/<slug>/agent-transcripts/<composerId>` to the destination slug under the new composer id, including a same-named `<composerId>.jsonl`, and leave the source tree. On move, relocate that directory and keep the composer id. Verify temp-home tests for both, plus a missing source directory still succeeding.
 
-## 4. Full check
+- [ ] 3.3 Add `--no-agent-transcripts` on `copy` and `move` (`BooleanOptionalAction`, default transfer). When set, skip the transcript directory and still migrate global agent rows. When the destination child already exists, leave it and, on move, also leave the source child. Verify CLI tests for the flag and the existing-child case.
 
-- [ ] 4.1 Run the full suite with `.venv/bin/python -m unittest -v` and verify every test passes.
+## 4. copy and move wiring
+
+- [ ] 4.1 Call agent migration at the end of copy and move, after the destination folder exists and its workspace id is computed, for both a new storage directory and an existing one (merge and overwrite). Verify a temp-directory test that a birthtime fraction at or above 0.5 stores agent headers on the rounded-millisecond workspace id, and that an already-existing destination storage id still receives the agents.
+
+- [ ] 4.2 Document the macOS `birthtime.getTime()` salt, the global agent index, the `agent-transcripts` path, and `--no-agent-transcripts` in README "What exactly happens". Verify that section states each fact.
+
+## 5. Full check
+
+- [ ] 5.1 Run the full suite with `.venv/bin/python -m unittest -v` and verify every test passes.
 
 ## Workflow follow-up
 
