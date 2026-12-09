@@ -106,6 +106,57 @@ def _read_focus(path: Path) -> dict:
     return json.loads(row[0])
 
 
+_EDITOR_STATE_KEY = "workbench.parts.embeddedAuxBarEditor.state"
+
+
+def _insert_editor_tab(path: Path, composer_id: str) -> None:
+    payload = {
+        "serializedGrid": {
+            "root": {
+                "type": "branch",
+                "data": [
+                    {
+                        "type": "leaf",
+                        "data": {
+                            "editors": [
+                                {
+                                    "id": "workbench.editor.composer.input",
+                                    "value": json.dumps(
+                                        {
+                                            "composerId": composer_id,
+                                            "restoreInRegularEditorGroup": True,
+                                        },
+                                        separators=(",", ":"),
+                                    ),
+                                }
+                            ]
+                        },
+                    }
+                ],
+            }
+        }
+    }
+    con = sqlite3.connect(path)
+    con.execute(
+        "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
+        (_EDITOR_STATE_KEY, json.dumps(payload)),
+    )
+    con.commit()
+    con.close()
+
+
+def _editor_composer_id(path: Path) -> str:
+    con = sqlite3.connect(path)
+    row = con.execute(
+        "SELECT value FROM ItemTable WHERE key = ?",
+        (_EDITOR_STATE_KEY,),
+    ).fetchone()
+    con.close()
+    payload = json.loads(row[0])
+    encoded = payload["serializedGrid"]["root"]["data"][0]["data"]["editors"][0]["value"]
+    return str(json.loads(encoded)["composerId"])
+
+
 def _headers(path: Path) -> list[sqlite3.Row]:
     con = _connect(path)
     con.row_factory = sqlite3.Row
@@ -113,6 +164,17 @@ def _headers(path: Path) -> list[sqlite3.Row]:
         return list(con.execute("SELECT * FROM composerHeaders ORDER BY composerId"))
     finally:
         con.close()
+
+
+def _kv_type(path: Path, key: str) -> str | None:
+    con = _connect(path)
+    try:
+        row = con.execute("SELECT typeof(value) FROM cursorDiskKV WHERE key=?", (key,)).fetchone()
+    finally:
+        con.close()
+    if row is None:
+        return None
+    return str(row[0])
 
 
 def _kv(path: Path, key: str) -> bytes | None:
@@ -215,6 +277,55 @@ class CopyAgentHistoryTest(unittest.TestCase):
             self.assertEqual(dest_bubble["text"], "leave /src/proj alone")
             self.assertEqual(dest_bubble["composerId"], result.id_map[composer_id])
             self.assertIsNotNone(_kv(db, f"bubbleId:{composer_id}:{bubble_id}"))
+            # * Cursor's cursorDiskKVGet ignores values whose sqlite type is not text.
+            new_id = result.id_map[composer_id]
+            self.assertEqual(_kv_type(db, f"composerData:{new_id}"), "text")
+            self.assertEqual(_kv_type(db, f"bubbleId:{new_id}:{bubble_id}"), "text")
+
+    def test_copy_duplicates_conversation_header_chunk(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            db = Path(raw) / "state.vscdb"
+            _init_global_db(db)
+            composer_id = "11111111-1111-1111-1111-111111111111"
+            bubble_id = "bubble-1"
+            new_id = "22222222-2222-2222-2222-222222222222"
+            _insert_header(
+                db,
+                composer_id=composer_id,
+                workspace_id="src-ws",
+                value={"composerId": composer_id, "name": "n", "workspaceIdentifier": {"id": "src-ws"}},
+            )
+            _insert_kv(
+                db,
+                f"composerData:{composer_id}",
+                json.dumps(
+                    {
+                        "composerId": composer_id,
+                        "headerLog": {"chunkSize": 256, "chunkCount": 1, "count": 1, "generation": "gen-1"},
+                    }
+                ).encode("utf-8"),
+            )
+            chunk_key = f"composerConvHeaders:{composer_id}:000000"
+            _insert_kv(
+                db,
+                chunk_key,
+                json.dumps([{"bubbleId": bubble_id, "type": 1}]).encode("utf-8"),
+            )
+            result = copy_agent_history(
+                global_db=db,
+                src_workspace_id="src-ws",
+                dst_workspace_id="dst-ws",
+                src_folder=Path("/src"),
+                dst_folder=Path("/dst"),
+                new_composer_id=lambda: new_id,
+            )
+            copied_key = f"composerConvHeaders:{result.id_map[composer_id]}:000000"
+            self.assertEqual(
+                json.loads(_kv(db, copied_key).decode("utf-8")),
+                [{"bubbleId": bubble_id, "type": 1}],
+            )
+            self.assertEqual(_kv_type(db, copied_key), "text")
+            self.assertIsNotNone(_kv(db, chunk_key))
 
     def test_copy_remaps_subagent_parent_and_keeps_source_parent(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -566,3 +677,45 @@ class FocusIdTest(unittest.TestCase):
             new = result.id_map[old]
             self.assertEqual(payload["selectedComposerIds"], [new, "draft-id"])
             self.assertEqual(payload["lastFocusedComposerIds"], [new])
+
+    def test_copy_points_restored_agent_tab_at_destination_header(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            global_db = tmp / "state.vscdb"
+            workspace_db = tmp / "workspace.vscdb"
+            _init_global_db(global_db)
+            old = "11111111-1111-1111-1111-111111111111"
+            new = "22222222-2222-2222-2222-222222222222"
+            _insert_header(
+                global_db,
+                composer_id=old,
+                workspace_id="src-ws",
+                value={
+                    "composerId": old,
+                    "name": "Cavekit specification initialization",
+                    "workspaceIdentifier": {"id": "src-ws"},
+                },
+            )
+            _init_workspace_db(
+                workspace_db,
+                {"selectedComposerIds": [old], "lastFocusedComposerIds": [old]},
+            )
+            _insert_editor_tab(workspace_db, old)
+            copy_agent_history(
+                global_db=global_db,
+                src_workspace_id="src-ws",
+                dst_workspace_id="dst-ws",
+                src_folder=Path("/src"),
+                dst_folder=Path("/dst"),
+                workspace_db=workspace_db,
+                new_composer_id=lambda: new,
+            )
+            self.assertEqual(_editor_composer_id(workspace_db), new)
+            dest_headers = [
+                row for row in _headers(global_db) if row["workspaceId"] == "dst-ws"
+            ]
+            self.assertEqual([row["composerId"] for row in dest_headers], [new])
+            source_headers = [
+                row for row in _headers(global_db) if row["composerId"] == old
+            ]
+            self.assertEqual(source_headers[0]["workspaceId"], "src-ws")

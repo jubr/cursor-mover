@@ -275,35 +275,96 @@ def _rename_same_named_jsonl(target: Path, source_name: str, dest_name: str) -> 
         old.rename(new)
 
 
+# * Cursor restores open agent tabs from this memento. Show Chat History
+# * lists headers for the open workspace only, so a tab left on a source
+# * composer id never appears in that dropdown.
+_EDITOR_STATE_KEY = "workbench.parts.embeddedAuxBarEditor.state"
+
+
 def _rewrite_focus(workspace_db: Path, id_map: dict[str, str]) -> None:
     con = sqlite3.connect(workspace_db.as_posix())
     try:
-        row = con.execute(
-            "SELECT value FROM ItemTable WHERE key = 'composer.composerData'"
-        ).fetchone()
-        if row is None:
-            return
-        payload = json.loads(row[0])
-        if not isinstance(payload, dict):
-            return
-        changed = False
-        for key in ("selectedComposerIds", "lastFocusedComposerIds"):
-            ids = payload.get(key)
-            if not isinstance(ids, list):
-                continue
-            mapped = [id_map.get(item, item) if isinstance(item, str) else item for item in ids]
-            if mapped != ids:
-                payload[key] = mapped
-                changed = True
-        if not changed:
-            return
-        con.execute(
-            "UPDATE ItemTable SET value = ? WHERE key = 'composer.composerData'",
-            (json.dumps(payload),),
-        )
-        con.commit()
+        changed = _rewrite_composer_data(con, id_map)
+        changed = _rewrite_editor_state(con, id_map) or changed
+        if changed:
+            con.commit()
     finally:
         con.close()
+
+
+def _rewrite_composer_data(con: sqlite3.Connection, id_map: dict[str, str]) -> bool:
+    row = con.execute(
+        "SELECT value FROM ItemTable WHERE key = 'composer.composerData'"
+    ).fetchone()
+    if row is None:
+        return False
+    payload = json.loads(row[0])
+    if not isinstance(payload, dict):
+        return False
+    changed = False
+    for key in ("selectedComposerIds", "lastFocusedComposerIds"):
+        ids = payload.get(key)
+        if not isinstance(ids, list):
+            continue
+        mapped = [id_map.get(item, item) if isinstance(item, str) else item for item in ids]
+        if mapped != ids:
+            payload[key] = mapped
+            changed = True
+    if not changed:
+        return False
+    con.execute(
+        "UPDATE ItemTable SET value = ? WHERE key = 'composer.composerData'",
+        (json.dumps(payload),),
+    )
+    return True
+
+
+def _rewrite_editor_state(con: sqlite3.Connection, id_map: dict[str, str]) -> bool:
+    row = con.execute(
+        "SELECT value FROM ItemTable WHERE key = ?",
+        (_EDITOR_STATE_KEY,),
+    ).fetchone()
+    if row is None:
+        return False
+    raw = row[0]
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+    payload = json.loads(raw)
+    rewritten = _map_editor_composer_ids(payload, id_map)
+    if rewritten == payload:
+        return False
+    con.execute(
+        "UPDATE ItemTable SET value = ? WHERE key = ?",
+        (json.dumps(rewritten), _EDITOR_STATE_KEY),
+    )
+    return True
+
+
+def _map_editor_composer_ids(value: Any, id_map: dict[str, str]) -> Any:
+    if isinstance(value, dict):
+        mapped: dict[Any, Any] = {}
+        for key, item in value.items():
+            if key == "value" and isinstance(item, str):
+                mapped[key] = _map_embedded_composer_id(item, id_map)
+            else:
+                mapped[key] = _map_editor_composer_ids(item, id_map)
+        return mapped
+    if isinstance(value, list):
+        return [_map_editor_composer_ids(item, id_map) for item in value]
+    return value
+
+
+def _map_embedded_composer_id(text: str, id_map: dict[str, str]) -> str:
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return text
+    if not isinstance(parsed, dict):
+        return text
+    composer_id = parsed.get("composerId")
+    if not isinstance(composer_id, str) or composer_id not in id_map:
+        return text
+    return text.replace(composer_id, id_map[composer_id], 1)
 
 
 def _load_bodies(con: sqlite3.Connection, composer_ids: list[str]) -> dict[str, list[tuple[str, bytes]]]:
@@ -315,7 +376,9 @@ def _load_bodies(con: sqlite3.Connection, composer_ids: list[str]) -> dict[str, 
             (f"composerData:{composer_id}",),
         ).fetchone()
         if exact is not None:
-            rows.append((str(exact["key"]), _as_bytes(exact["value"])))
+            raw_body = _as_bytes(exact["value"])
+            rows.append((str(exact["key"]), raw_body))
+            rows.extend(_header_chunk_rows(con, composer_id, raw_body))
         prefix = f"bubbleId:{composer_id}:"
         for row in con.execute(
             "SELECT key, value FROM cursorDiskKV WHERE key LIKE ?",
@@ -336,14 +399,14 @@ def _plan_writes(
     dst_workspace_id: str,
     src_folder: Path,
     dst_folder: Path,
-) -> tuple[list[tuple[str, str, str, sqlite3.Row]], list[tuple[str, bytes]]]:
+) -> tuple[list[tuple[str, str, str, sqlite3.Row]], list[tuple[str, str | bytes]]]:
     """Returns header rows to write and disk KV pairs.
 
     Header tuple is (destination composer id, destination workspace id, JSON, source row).
     """
     del mode
     header_writes: list[tuple[str, str, str, sqlite3.Row]] = []
-    disk_writes: list[tuple[str, bytes]] = []
+    disk_writes: list[tuple[str, str | bytes]] = []
     for row in headers:
         old_id = str(row["composerId"])
         new_id = id_map[old_id]
@@ -377,12 +440,45 @@ def _plan_writes(
     return header_writes, disk_writes
 
 
+def _header_chunk_rows(
+    con: sqlite3.Connection,
+    composer_id: str,
+    composer_data: bytes,
+) -> list[tuple[str, bytes]]:
+    try:
+        parsed = json.loads(composer_data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    if not isinstance(parsed, dict):
+        return []
+    header_log = parsed.get("headerLog")
+    if not isinstance(header_log, dict):
+        return []
+    chunk_count = header_log.get("chunkCount")
+    if not isinstance(chunk_count, int) or chunk_count < 1 or chunk_count > 65536:
+        return []
+    rows: list[tuple[str, bytes]] = []
+    for index in range(chunk_count):
+        key = f"composerConvHeaders:{composer_id}:{index:06d}"
+        row = con.execute(
+            "SELECT key, value FROM cursorDiskKV WHERE key = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            continue
+        rows.append((str(row["key"]), _as_bytes(row["value"])))
+    return rows
+
+
 def _retarget_disk_key(key: str, old_id: str, new_id: str) -> str:
     if key == f"composerData:{old_id}":
         return f"composerData:{new_id}"
     prefix = f"bubbleId:{old_id}:"
     if key.startswith(prefix):
         return f"bubbleId:{new_id}:{key[len(prefix):]}"
+    chunk_prefix = f"composerConvHeaders:{old_id}:"
+    if key.startswith(chunk_prefix):
+        return f"composerConvHeaders:{new_id}:{key[len(chunk_prefix):]}"
     return key
 
 
@@ -394,14 +490,19 @@ def _rewrite_blob(
     dst_workspace_id: str,
     src_folder: Path,
     dst_folder: Path,
-) -> bytes:
+) -> str | bytes:
+    # * cursorDiskKVGet returns only sqlite text. Bytes land as blobs and the
+    # * chat title shows while the body is treated as missing.
     try:
         text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+    try:
         parsed = json.loads(text)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return raw
+    except json.JSONDecodeError:
+        return text
     if not isinstance(parsed, (dict, list)):
-        return raw
+        return text
     rewritten = _rewrite(
         parsed,
         id_map=id_map,
@@ -410,7 +511,7 @@ def _rewrite_blob(
         src_folder=src_folder,
         dst_folder=dst_folder,
     )
-    return json.dumps(rewritten, ensure_ascii=False).encode("utf-8")
+    return json.dumps(rewritten, ensure_ascii=False)
 
 
 def _rewrite(
@@ -499,7 +600,7 @@ def _write_backup(
     con: sqlite3.Connection,
     global_db: Path,
     header_writes: list[tuple[str, str, str, sqlite3.Row]],
-    disk_writes: list[tuple[str, bytes]],
+    disk_writes: list[tuple[str, str | bytes]],
 ) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     backup_path = global_db.with_name(f"{global_db.name}.agent-backup-{stamp}.jsonl")
@@ -544,7 +645,7 @@ def _apply_writes(
     *,
     mode: str,
     header_writes: list[tuple[str, str, str, sqlite3.Row]],
-    disk_writes: list[tuple[str, bytes]],
+    disk_writes: list[tuple[str, str | bytes]],
 ) -> None:
     for composer_id, workspace_id, payload, source in header_writes:
         if mode == "move":
