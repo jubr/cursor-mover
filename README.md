@@ -151,8 +151,13 @@ Note: `copy` / `move` / `merge` require that the workspace folder was opened in 
 
 About `--dst` semantics:
 
-- If `--dst` **does not match** the source folder name (`--src`), then `--dst` is considered a *container* and the actual destination will be `--dst/<src name>`.
-- If `--dst` **matches** the source folder name, then the copy/move is performed directly into `--dst`.
+- By default, if `--dst` **does not match** the source folder name (`--src`), then `--dst` is considered a *container* and the actual destination will be `--dst/<src name>`.
+- By default, if `--dst` **matches** the source folder name, then the copy/move is performed directly into `--dst`.
+- With `--dst-use-verbatim`, `--dst` is always the final folder. The source folder name is not appended, even when the names differ.
+
+```powershell
+python -m cursor_mover copy --src "G:\GitHub\RUSTDemo" --dst "T:\Temp\RustDemoOtherName" --dst-use-verbatim
+```
 
 Check (doctor):
 
