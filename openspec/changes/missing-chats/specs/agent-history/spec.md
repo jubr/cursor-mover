@@ -59,12 +59,18 @@ The tool MUST rewrite source-folder file URIs and folder paths in migrated agent
 - **AND** the source record still uses the source folder
 
 ### Requirement: Destination focus ids exist on the destination
-The destination workspace MUST record selected and last-focused composer ids that belong to the destination workspace after the transfer.
+The destination workspace MUST record selected and last-focused composer ids that belong to the destination workspace after the transfer. On copy, restored agent editor tabs MUST use those destination composer ids. Show Chat History lists agent headers for the open workspace, so a tab that still points at a source composer id stays off that list.
 
 #### Scenario: copy mints new composer ids
 - **WHEN** copy assigns new composer ids
 - **THEN** the destination selected and last-focused composer ids are destination ids
 - **AND** they are not the source composer ids
+
+#### Scenario: restored agent tab is on the destination history list
+- **WHEN** copy finishes and the cloned workspace editor state points at a source composer id
+- **THEN** the destination editor tab points at the destination composer id
+- **AND** that id is an agent header for the destination workspace
+- **AND** the source agent header still uses the source composer id
 
 ### Requirement: Locked global database blocks migration
 The tool MUST abort agent migration before it writes global agent rows when the global database, its WAL, or its SHM is locked. The tool MUST continue only when the operator sets the existing unsafe database override.

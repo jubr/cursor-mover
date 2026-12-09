@@ -66,6 +66,8 @@ Skip opaque fields listed under Non-Goals. Bubble values that are JSON get the s
 
 After the id map exists, update the destination workspace `ItemTable` key `composer.composerData`: replace `selectedComposerIds` and `lastFocusedComposerIds` entries that appear in the map. Leave ids that are not in the map (a draft Cursor already created in an existing destination). If a mapped source focus id exists, the destination focus includes that mapped id.
 
+Also rewrite `workbench.parts.embeddedAuxBarEditor.state`. Cursor restores open agent tabs from that memento. Each composer editor stores `composerId` inside a JSON string on `editors[].value`. On copy, replace those ids through the same map. Show Chat History loads `composerHeaders` for the open workspace id only, so a tab left on the source composer id is absent from that dropdown. Move keeps composer ids, so the memento stays as stored.
+
 ### 6. Existing destination storage
 
 Keep today's branch: merge workspace DB when asked, otherwise overwrite the storage directory. In both cases run agent migration onto the destination workspace id that `compute_folder_workspace_id` returns after the folder is final. Agent migration does not depend on the workspace DB having been empty.
