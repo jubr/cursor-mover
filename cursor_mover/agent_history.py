@@ -1,0 +1,488 @@
+"""Copy and move Cursor agent chats stored in the global database."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from cursor_mover.locks import assert_paths_unlocked
+
+# * Message prose and encrypted blobs stay byte-for-byte. Path rewrite walks
+# * every other field.
+_OPAQUE_FIELDS = frozenset(
+    {
+        "conversationState",
+        "richText",
+        "text",
+        "speculativeSummarizationEncryptionKey",
+        "blobEncryptionKey",
+    }
+)
+
+_HEADER_SELECT = """
+SELECT composerId, workspaceId, createdAt, lastUpdatedAt, isArchived,
+       isSubagent, recency, checkpointAt, value, subagentTypeName
+FROM composerHeaders
+WHERE workspaceId = ?
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class AgentMigrationResult:
+    """Outcome of one agent-history transfer."""
+
+    id_map: dict[str, str]
+    backup_path: Path | None
+    header_count: int
+
+
+def copy_agent_history(
+    *,
+    global_db: Path,
+    src_workspace_id: str,
+    dst_workspace_id: str,
+    src_folder: Path,
+    dst_folder: Path,
+    unsafe_db: bool = False,
+    new_composer_id: Callable[[], str] | None = None,
+    workspace_db: Path | None = None,
+) -> AgentMigrationResult:
+    """Duplicates source-workspace agents onto the destination workspace.
+
+    Args:
+        global_db: Path to `globalStorage/state.vscdb`.
+        src_workspace_id: Workspace id the source agents are bound to.
+        dst_workspace_id: Workspace id Cursor opens for the destination folder.
+        src_folder: Source workspace folder. Structured paths under it are rewritten.
+        dst_folder: Destination workspace folder.
+        unsafe_db: Skip the global database lock check.
+        new_composer_id: Supplies destination composer ids. Default is uuid4.
+        workspace_db: Destination workspace `state.vscdb` whose focus ids are remapped.
+
+    Returns:
+        Id map and backup location. Source rows are left in place.
+    """
+    return _transfer(
+        mode="copy",
+        global_db=global_db,
+        src_workspace_id=src_workspace_id,
+        dst_workspace_id=dst_workspace_id,
+        src_folder=src_folder,
+        dst_folder=dst_folder,
+        unsafe_db=unsafe_db,
+        new_composer_id=new_composer_id or (lambda: str(uuid.uuid4())),
+        workspace_db=workspace_db,
+    )
+
+
+def move_agent_history(
+    *,
+    global_db: Path,
+    src_workspace_id: str,
+    dst_workspace_id: str,
+    src_folder: Path,
+    dst_folder: Path,
+    unsafe_db: bool = False,
+    workspace_db: Path | None = None,
+) -> AgentMigrationResult:
+    """Retargets source-workspace agents onto the destination workspace.
+
+    Args:
+        global_db: Path to `globalStorage/state.vscdb`.
+        src_workspace_id: Workspace id the agents are bound to now.
+        dst_workspace_id: Workspace id Cursor opens for the destination folder.
+        src_folder: Source workspace folder.
+        dst_folder: Destination workspace folder.
+        unsafe_db: Skip the global database lock check.
+        workspace_db: Destination workspace `state.vscdb` whose focus ids are remapped.
+
+    Returns:
+        Identity id map and backup location. Composer ids stay the same.
+    """
+    return _transfer(
+        mode="move",
+        global_db=global_db,
+        src_workspace_id=src_workspace_id,
+        dst_workspace_id=dst_workspace_id,
+        src_folder=src_folder,
+        dst_folder=dst_folder,
+        unsafe_db=unsafe_db,
+        new_composer_id=lambda: "",
+        workspace_db=workspace_db,
+    )
+
+
+def _transfer(
+    *,
+    mode: str,
+    global_db: Path,
+    src_workspace_id: str,
+    dst_workspace_id: str,
+    src_folder: Path,
+    dst_folder: Path,
+    unsafe_db: bool,
+    new_composer_id: Callable[[], str],
+    workspace_db: Path | None,
+) -> AgentMigrationResult:
+    global_db = global_db.resolve()
+    if not unsafe_db:
+        assert_paths_unlocked(
+            [
+                global_db,
+                global_db.with_name(global_db.name + "-wal"),
+                global_db.with_name(global_db.name + "-shm"),
+            ]
+        )
+
+    con = sqlite3.connect(global_db.as_posix())
+    con.row_factory = sqlite3.Row
+    try:
+        headers = list(con.execute(_HEADER_SELECT, (src_workspace_id,)))
+        if not headers:
+            return AgentMigrationResult(id_map={}, backup_path=None, header_count=0)
+
+        if mode == "copy":
+            id_map = {str(row["composerId"]): new_composer_id() for row in headers}
+        else:
+            id_map = {str(row["composerId"]): str(row["composerId"]) for row in headers}
+
+        bodies = _load_bodies(con, list(id_map))
+        header_writes, disk_writes = _plan_writes(
+            mode=mode,
+            headers=headers,
+            bodies=bodies,
+            id_map=id_map,
+            src_workspace_id=src_workspace_id,
+            dst_workspace_id=dst_workspace_id,
+            src_folder=src_folder,
+            dst_folder=dst_folder,
+        )
+        backup_path = _write_backup(con, global_db, header_writes, disk_writes)
+        _apply_writes(con, mode=mode, header_writes=header_writes, disk_writes=disk_writes)
+        con.commit()
+    finally:
+        con.close()
+
+    if workspace_db is not None:
+        _rewrite_focus(workspace_db, id_map)
+
+    return AgentMigrationResult(id_map=id_map, backup_path=backup_path, header_count=len(id_map))
+
+
+def _rewrite_focus(workspace_db: Path, id_map: dict[str, str]) -> None:
+    con = sqlite3.connect(workspace_db.as_posix())
+    try:
+        row = con.execute(
+            "SELECT value FROM ItemTable WHERE key = 'composer.composerData'"
+        ).fetchone()
+        if row is None:
+            return
+        payload = json.loads(row[0])
+        if not isinstance(payload, dict):
+            return
+        changed = False
+        for key in ("selectedComposerIds", "lastFocusedComposerIds"):
+            ids = payload.get(key)
+            if not isinstance(ids, list):
+                continue
+            mapped = [id_map.get(item, item) if isinstance(item, str) else item for item in ids]
+            if mapped != ids:
+                payload[key] = mapped
+                changed = True
+        if not changed:
+            return
+        con.execute(
+            "UPDATE ItemTable SET value = ? WHERE key = 'composer.composerData'",
+            (json.dumps(payload),),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def _load_bodies(con: sqlite3.Connection, composer_ids: list[str]) -> dict[str, list[tuple[str, bytes]]]:
+    bodies: dict[str, list[tuple[str, bytes]]] = {}
+    for composer_id in composer_ids:
+        rows: list[tuple[str, bytes]] = []
+        exact = con.execute(
+            "SELECT key, value FROM cursorDiskKV WHERE key = ?",
+            (f"composerData:{composer_id}",),
+        ).fetchone()
+        if exact is not None:
+            rows.append((str(exact["key"]), _as_bytes(exact["value"])))
+        prefix = f"bubbleId:{composer_id}:"
+        for row in con.execute(
+            "SELECT key, value FROM cursorDiskKV WHERE key LIKE ?",
+            (prefix + "%",),
+        ):
+            rows.append((str(row["key"]), _as_bytes(row["value"])))
+        bodies[composer_id] = rows
+    return bodies
+
+
+def _plan_writes(
+    *,
+    mode: str,
+    headers: list[sqlite3.Row],
+    bodies: dict[str, list[tuple[str, bytes]]],
+    id_map: dict[str, str],
+    src_workspace_id: str,
+    dst_workspace_id: str,
+    src_folder: Path,
+    dst_folder: Path,
+) -> tuple[list[tuple[str, str, str, sqlite3.Row]], list[tuple[str, bytes]]]:
+    """Returns header rows to write and disk KV pairs.
+
+    Header tuple is (destination composer id, destination workspace id, JSON, source row).
+    """
+    del mode
+    header_writes: list[tuple[str, str, str, sqlite3.Row]] = []
+    disk_writes: list[tuple[str, bytes]] = []
+    for row in headers:
+        old_id = str(row["composerId"])
+        new_id = id_map[old_id]
+        header = json.loads(row["value"])
+        rewritten = _rewrite(
+            header,
+            id_map=id_map,
+            src_workspace_id=src_workspace_id,
+            dst_workspace_id=dst_workspace_id,
+            src_folder=src_folder,
+            dst_folder=dst_folder,
+        )
+        header_writes.append(
+            (new_id, dst_workspace_id, json.dumps(rewritten, ensure_ascii=False), row)
+        )
+        for key, raw in bodies.get(old_id, []):
+            new_key = _retarget_disk_key(key, old_id, new_id)
+            disk_writes.append(
+                (
+                    new_key,
+                    _rewrite_blob(
+                        raw,
+                        id_map=id_map,
+                        src_workspace_id=src_workspace_id,
+                        dst_workspace_id=dst_workspace_id,
+                        src_folder=src_folder,
+                        dst_folder=dst_folder,
+                    ),
+                )
+            )
+    return header_writes, disk_writes
+
+
+def _retarget_disk_key(key: str, old_id: str, new_id: str) -> str:
+    if key == f"composerData:{old_id}":
+        return f"composerData:{new_id}"
+    prefix = f"bubbleId:{old_id}:"
+    if key.startswith(prefix):
+        return f"bubbleId:{new_id}:{key[len(prefix):]}"
+    return key
+
+
+def _rewrite_blob(
+    raw: bytes,
+    *,
+    id_map: dict[str, str],
+    src_workspace_id: str,
+    dst_workspace_id: str,
+    src_folder: Path,
+    dst_folder: Path,
+) -> bytes:
+    try:
+        text = raw.decode("utf-8")
+        parsed = json.loads(text)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return raw
+    if not isinstance(parsed, (dict, list)):
+        return raw
+    rewritten = _rewrite(
+        parsed,
+        id_map=id_map,
+        src_workspace_id=src_workspace_id,
+        dst_workspace_id=dst_workspace_id,
+        src_folder=src_folder,
+        dst_folder=dst_folder,
+    )
+    return json.dumps(rewritten, ensure_ascii=False).encode("utf-8")
+
+
+def _rewrite(
+    value: Any,
+    *,
+    id_map: dict[str, str],
+    src_workspace_id: str,
+    dst_workspace_id: str,
+    src_folder: Path,
+    dst_folder: Path,
+) -> Any:
+    if isinstance(value, dict):
+        rewritten: dict[Any, Any] = {}
+        for key, item in value.items():
+            new_key = key
+            if isinstance(key, str):
+                new_key = _rewrite_string(
+                    key,
+                    id_map=id_map,
+                    src_workspace_id=src_workspace_id,
+                    dst_workspace_id=dst_workspace_id,
+                    src_folder=src_folder,
+                    dst_folder=dst_folder,
+                )
+            if isinstance(key, str) and key in _OPAQUE_FIELDS:
+                rewritten[new_key] = item
+                continue
+            rewritten[new_key] = _rewrite(
+                item,
+                id_map=id_map,
+                src_workspace_id=src_workspace_id,
+                dst_workspace_id=dst_workspace_id,
+                src_folder=src_folder,
+                dst_folder=dst_folder,
+            )
+        return rewritten
+    if isinstance(value, list):
+        return [
+            _rewrite(
+                item,
+                id_map=id_map,
+                src_workspace_id=src_workspace_id,
+                dst_workspace_id=dst_workspace_id,
+                src_folder=src_folder,
+                dst_folder=dst_folder,
+            )
+            for item in value
+        ]
+    if isinstance(value, str):
+        return _rewrite_string(
+            value,
+            id_map=id_map,
+            src_workspace_id=src_workspace_id,
+            dst_workspace_id=dst_workspace_id,
+            src_folder=src_folder,
+            dst_folder=dst_folder,
+        )
+    return value
+
+
+def _rewrite_string(
+    value: str,
+    *,
+    id_map: dict[str, str],
+    src_workspace_id: str,
+    dst_workspace_id: str,
+    src_folder: Path,
+    dst_folder: Path,
+) -> str:
+    if value in id_map:
+        return id_map[value]
+    if value == src_workspace_id:
+        return dst_workspace_id
+    src_path = src_folder.as_posix()
+    dst_path = dst_folder.as_posix()
+    src_uri = "file://" + src_path
+    dst_uri = "file://" + dst_path
+    if value.startswith(src_uri):
+        return dst_uri + value[len(src_uri) :]
+    if value.startswith(src_path):
+        return dst_path + value[len(src_path) :]
+    return value
+
+
+def _write_backup(
+    con: sqlite3.Connection,
+    global_db: Path,
+    header_writes: list[tuple[str, str, str, sqlite3.Row]],
+    disk_writes: list[tuple[str, bytes]],
+) -> Path:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup_path = global_db.with_name(f"{global_db.name}.agent-backup-{stamp}.jsonl")
+    lines: list[str] = []
+    for composer_id, _workspace_id, _payload, _source in header_writes:
+        previous = _read_current(con, "composerHeaders", composer_id)
+        record: dict[str, Any] = {
+            "table": "composerHeaders",
+            "key": composer_id,
+            "absent": previous is None,
+        }
+        if isinstance(previous, str):
+            record["value"] = previous
+        lines.append(json.dumps(record, ensure_ascii=False))
+    for key, _new_value in disk_writes:
+        previous = _read_current(con, "cursorDiskKV", key)
+        record = {"table": "cursorDiskKV", "key": key, "absent": previous is None}
+        if isinstance(previous, bytes):
+            record["value_b64"] = __import__("base64").b64encode(previous).decode("ascii")
+        lines.append(json.dumps(record, ensure_ascii=False))
+    backup_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return backup_path
+
+
+def _read_current(con: sqlite3.Connection, table: str, key: str) -> str | bytes | None:
+    if table == "composerHeaders":
+        row = con.execute(
+            "SELECT value FROM composerHeaders WHERE composerId = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return str(row["value"])
+    row = con.execute("SELECT value FROM cursorDiskKV WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return None
+    return _as_bytes(row["value"])
+
+
+def _apply_writes(
+    con: sqlite3.Connection,
+    *,
+    mode: str,
+    header_writes: list[tuple[str, str, str, sqlite3.Row]],
+    disk_writes: list[tuple[str, bytes]],
+) -> None:
+    for composer_id, workspace_id, payload, source in header_writes:
+        if mode == "move":
+            con.execute(
+                "UPDATE composerHeaders SET workspaceId = ?, value = ? WHERE composerId = ?",
+                (workspace_id, payload, composer_id),
+            )
+            continue
+        con.execute(
+            """
+            INSERT INTO composerHeaders (
+                composerId, workspaceId, createdAt, lastUpdatedAt, isArchived,
+                isSubagent, recency, checkpointAt, value, subagentTypeName
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                composer_id,
+                workspace_id,
+                source["createdAt"],
+                source["lastUpdatedAt"],
+                source["isArchived"],
+                source["isSubagent"],
+                source["recency"],
+                source["checkpointAt"],
+                payload,
+                source["subagentTypeName"],
+            ),
+        )
+    for key, value in disk_writes:
+        con.execute(
+            "INSERT INTO cursorDiskKV(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+
+def _as_bytes(value: Any) -> bytes:
+    if isinstance(value, memoryview):
+        return value.tobytes()
+    if isinstance(value, bytes):
+        return value
+    return str(value).encode("utf-8")
