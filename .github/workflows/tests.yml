@@ -10,8 +10,10 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     strategy:
+      # * GitHub is not assigning macos-latest (macOS 26 arm64). Those jobs
+      # * cancel after 15 minutes with no steps. Darwin tests run locally.
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         python-version: ['3.11', '3.13']
     
     steps:
