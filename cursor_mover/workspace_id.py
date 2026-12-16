@@ -10,8 +10,8 @@ Important:
   The ID for a folder workspace is NOT derived from the `file:///...` URI string.
   It's derived from the filesystem path and platform-specific stat metadata:
 
-  - Windows: md5(fsPath + birthtimeMs)
-  - macOS:   md5(fsPath + birthtimeMs)
+  - Windows: md5(fsPath + floor(birthtimeMs))
+  - macOS:   md5(fsPath + birthtime.getTime())  # round half up
   - Linux:   md5(fsPath + inode)
 """
 
@@ -80,17 +80,51 @@ def _normalize_fs_path_for_hash(path: Path) -> str:
     return path.as_posix()
 
 
-def _stat_salt_for_platform(stat: os.stat_result) -> str:
-    # * Linux: inode is stable for rename on same filesystem and matches upstream logic.
-    if sys.platform.startswith("linux"):
-        return str(stat.st_ino)
+def birthtime_salt_ms(birth_seconds: float, *, round_half_up: bool) -> str:
+    """Returns the birthtime millisecond string used as a workspace id salt.
 
-    # * Windows/macOS: use "birthtime" milliseconds.
+    Args:
+        birth_seconds: Birth time in seconds since the epoch.
+        round_half_up: True for macOS (`birthtime.getTime()`). False truncates
+            toward zero, which is the Windows `Math.floor(birthtimeMs)` salt.
+
+    Returns:
+        Decimal millisecond string.
+    """
+    millis = birth_seconds * 1000.0
+    if round_half_up:
+        # * Node `new Date(ms + 0.5).getTime()` rounds half away from zero for
+        # * positive birthtimes. Python round() is half-even and disagrees at .5.
+        return str(int(millis + 0.5))
+    return str(int(millis))
+
+
+def folder_stat_salt(*, platform: str, inode: int, birth_seconds: float) -> str:
+    """Returns the workspace id salt for one platform.
+
+    Args:
+        platform: `sys.platform` value (`linux`, `darwin`, `win32`, ...).
+        inode: Directory inode. Used on Linux.
+        birth_seconds: Birth time in seconds. Used on macOS and Windows.
+
+    Returns:
+        Decimal salt string.
+    """
+    if platform.startswith("linux"):
+        return str(inode)
+    # * Windows floors. macOS matches Node birthtime.getTime() (round half up).
+    round_half_up = not platform.startswith("win")
+    return birthtime_salt_ms(birth_seconds, round_half_up=round_half_up)
+
+
+def _stat_salt_for_platform(stat: os.stat_result) -> str:
     birth_s = getattr(stat, "st_birthtime", None)
     if birth_s is None:
         # * On Windows, Python exposes creation time as st_ctime.
         birth_s = stat.st_ctime
-
-    birth_ms = int(birth_s * 1000)
-    return str(birth_ms)
+    return folder_stat_salt(
+        platform=sys.platform,
+        inode=stat.st_ino,
+        birth_seconds=float(birth_s),
+    )
 

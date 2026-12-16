@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import tempfile
 import unittest
 from pathlib import Path
@@ -40,4 +41,23 @@ class CopyingTest(unittest.TestCase):
             # * Sanity: dst tree has exactly the same number of files.
             dst_files = sum(len(files) for _, _, files in os.walk(dst))
             self.assertEqual(dst_files, 2)
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "Windows has no AF_UNIX sockets")
+    def test_copy_skips_unix_socket_and_keeps_regular_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "src"
+            dst = tmp_path / "dst"
+            src.mkdir()
+            (src / "keep.txt").write_bytes(b"ok")
+            sock_path = src / "variant-worktrees.sock"
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.bind(os.fspath(sock_path))
+                stats = copy_tree_with_progress(src_dir=src, dst_dir=dst, desc="test")
+            finally:
+                sock.close()
+            self.assertEqual((dst / "keep.txt").read_bytes(), b"ok")
+            self.assertFalse((dst / "variant-worktrees.sock").exists())
+            self.assertEqual(stats.files_copied, 1)
 

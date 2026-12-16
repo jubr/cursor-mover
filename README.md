@@ -65,14 +65,25 @@ Cursor stores workspace data in:
 - `Cursor/User/workspaceStorage/<WORKSPACE_ID>/state.vscdb`
 - `Cursor/User/workspaceStorage/<WORKSPACE_ID>/workspace.json`
 
-Where `<WORKSPACE_ID>` is calculated from the path + file system metadata. On Windows, this is effectively `md5(fsPath + birthtimeMs)` (see `cursor_mover/workspace_id.py`).
+Where `<WORKSPACE_ID>` is `md5(fsPath + salt)` (see `cursor_mover/workspace_id.py`):
+
+- Linux: salt is the directory inode.
+- macOS: salt is `birthtime.getTime()` in milliseconds. That rounds half up: `int(seconds * 1000 + 0.5)`.
+- Windows: salt is `floor(birthtimeMs)`.
+
+Agent chats are indexed in `Cursor/User/globalStorage/state.vscdb`, not in the workspace DB. `composerHeaders` rows are filtered by `workspaceId`. Message bodies live in `cursorDiskKV` under `composerData:<composerId>` and `bubbleId:<composerId>:<bubbleId>`.
+
+`copy` duplicates those rows under new composer ids and rewrites structured paths to the destination folder. `move` keeps the composer ids and retargets `workspaceId`. Opaque message fields stay unchanged. Before those rows change, the tool writes `state.vscdb.agent-backup-<timestamp>.jsonl` next to the global DB. Close Cursor first. `--unsafe-db` skips the lock check.
+
+`copy` and `move` also transfer `~/.cursor/projects/<slug>/agent-transcripts`. `<slug>` is the workspace path with each non-alphanumeric run replaced by a single `-`, then trimmed. `--no-agent-transcripts` skips that directory. Global agent rows still migrate. The default is to transfer transcripts.
 
 Mode **C**:
 
 - copies/moves the project folder;
 - calculates the new `<WORKSPACE_ID>` for the new path;
-- copies `workspaceStorage/<old_id>` → `workspaceStorage/<new_id>`;
-- updates `workspace.json` inside `workspaceStorage/<new_id>` to the new folder URI.
+- copies `workspaceStorage/<old_id>` → `workspaceStorage/<new_id>` (or merges into an existing destination id);
+- updates `workspace.json` inside `workspaceStorage/<new_id>` to the new folder URI;
+- migrates the global agent index onto that new id, including when the destination storage id already exists.
 
 This is the **migration** path: use `copy` / `move` when you change the workspace folder location on disk.
 

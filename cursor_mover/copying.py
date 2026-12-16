@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import sys
 import time
 from dataclasses import dataclass
@@ -62,9 +63,13 @@ def build_copy_plan(src_dir: Path) -> CopyPlan:
 
         for filename in filenames:
             rel_file = rel_root / filename
+            full = src_dir / rel_file
+            # * A Unix socket cannot be opened for reading (errno 102).
+            if _is_unix_socket(full):
+                continue
             files.append(rel_file)
             try:
-                total_bytes += (src_dir / rel_file).stat().st_size
+                total_bytes += full.stat().st_size
             except OSError:
                 # ! If we cannot stat, still attempt to copy; size is unknown.
                 pass
@@ -153,6 +158,13 @@ def copy_tree_with_progress(
     )
 
 
+def _is_unix_socket(path: Path) -> bool:
+    try:
+        return stat.S_ISSOCK(path.stat().st_mode)
+    except OSError:
+        return False
+
+
 def _safe_sum_sizes(src_dir: Path, rel_files: Iterable[Path]) -> int:
     total = 0
     for rel_file in rel_files:
@@ -224,10 +236,14 @@ def _build_copy_plan_with_optional_progress(*, src_dir: Path, desc: str) -> Copy
 
             for filename in filenames:
                 rel_file = rel_root / filename
+                full = src_dir / rel_file
+                # * A Unix socket cannot be opened for reading (errno 102).
+                if _is_unix_socket(full):
+                    continue
                 files.append(rel_file)
                 scan.update(1)
                 try:
-                    total_bytes += (src_dir / rel_file).stat().st_size
+                    total_bytes += full.stat().st_size
                 except OSError:
                     # ! If we cannot stat, still attempt to copy; size is unknown.
                     pass

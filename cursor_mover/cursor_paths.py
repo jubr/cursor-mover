@@ -41,3 +41,8 @@ def global_storage_dir(cursor_user_dir: Path) -> Path:
     """Returns `globalStorage` directory under Cursor User dir."""
     return cursor_user_dir / "globalStorage"
 
+
+def default_projects_root() -> Path:
+    """Returns `~/.cursor/projects`, where agent transcripts live."""
+    return Path.home() / ".cursor" / "projects"
+

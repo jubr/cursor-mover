@@ -16,9 +16,10 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from cursor_mover.agent_history import copy_agent_history, move_agent_history
 from cursor_mover.console import error, info, success, warn
 from cursor_mover.copying import CopyStats, copy_tree_with_progress
-from cursor_mover.cursor_paths import default_cursor_user_dir, global_storage_dir
+from cursor_mover.cursor_paths import default_cursor_user_dir, default_projects_root, global_storage_dir
 from cursor_mover.locks import WorkspaceStorageLockedError, assert_paths_unlocked
 from cursor_mover.merge import MergeResult, merge_workspace_state, read_kv
 from cursor_mover.merge import _ensure_tables_exist  # pylint: disable=protected-access
@@ -147,6 +148,12 @@ def main(argv: list[str] | None = None) -> int:
             action="store_true",
             help="Ignore workspaceStorage DB lock check (unsafe; may copy inconsistent state).",
         )
+        copy_cmd.add_argument(
+            "--agent-transcripts",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help="Copy ~/.cursor/projects/<slug>/agent-transcripts (default: on).",
+        )
 
         move_cmd = sub.add_parser(
             "move", help="Move a workspace folder and migrate its Cursor chat history (mode C)."
@@ -195,6 +202,12 @@ def main(argv: list[str] | None = None) -> int:
             dest="unsafe_db",
             action="store_true",
             help="Ignore workspaceStorage DB lock check (unsafe; may copy inconsistent state).",
+        )
+        move_cmd.add_argument(
+            "--agent-transcripts",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help="Move ~/.cursor/projects/<slug>/agent-transcripts (default: on).",
         )
 
         repair_meta = sub.add_parser(
@@ -349,6 +362,7 @@ def main(argv: list[str] | None = None) -> int:
                     merge_workspace_storage=args.merge_workspace_storage,
                     unsafe_db=args.unsafe_db,
                     assume_yes=args.yes,
+                    include_transcripts=args.agent_transcripts,
                 )
                 return 0
             if args.cmd == "move":
@@ -362,6 +376,7 @@ def main(argv: list[str] | None = None) -> int:
                     merge_workspace_storage=args.merge_workspace_storage,
                     unsafe_db=args.unsafe_db,
                     assume_yes=args.yes,
+                    include_transcripts=args.agent_transcripts,
                 )
                 return 0
             if args.cmd == "repair-metadata":
@@ -2595,6 +2610,7 @@ def _cmd_copy_mode_c(
     merge_workspace_storage: bool,
     unsafe_db: bool,
     assume_yes: bool,
+    include_transcripts: bool = True,
 ) -> None:
     src = _normalize_workspace_path(src, role="Source", must_exist=True)
     dst_input = _normalize_workspace_path(dst, role="Destination", must_exist=False)
@@ -2660,6 +2676,18 @@ def _cmd_copy_mode_c(
             assume_yes=assume_yes,
         )
 
+    _migrate_global_agent_history(
+        mode="copy",
+        cursor_user_dir=cursor_user_dir,
+        src=src,
+        dst=dst,
+        src_workspace_id=src_ws_id,
+        dst_workspace_id=dst_ws_id,
+        dst_storage_dir=dst_storage_dir,
+        unsafe_db=unsafe_db,
+        include_transcripts=include_transcripts,
+    )
+
     success("OK")
     info(f"Copied workspace: {src} -> {dst}")
     if storage_merge_result is not None:
@@ -2693,6 +2721,7 @@ def _cmd_move_mode_c(
     merge_workspace_storage: bool,
     unsafe_db: bool,
     assume_yes: bool,
+    include_transcripts: bool = True,
 ) -> None:
     src = _normalize_workspace_path(src, role="Source", must_exist=True)
     dst_input = _normalize_workspace_path(dst, role="Destination", must_exist=False)
@@ -2754,6 +2783,18 @@ def _cmd_move_mode_c(
             assume_yes=assume_yes,
         )
 
+    _migrate_global_agent_history(
+        mode="move",
+        cursor_user_dir=cursor_user_dir,
+        src=src,
+        dst=dst,
+        src_workspace_id=src_ws_id,
+        dst_workspace_id=dst_ws_id,
+        dst_storage_dir=dst_storage_dir,
+        unsafe_db=unsafe_db,
+        include_transcripts=include_transcripts,
+    )
+
     success("OK")
     info(f"Moved workspace: {src} -> {dst}")
     if storage_merge_result is not None:
@@ -2773,6 +2814,44 @@ def _cmd_move_mode_c(
         info(f"Cloned workspaceStorage: {src_ws_id} -> {dst_ws_id}")
     if storage_copy_stats is not None:
         _print_copy_stats("WorkspaceStorage", storage_copy_stats)
+
+
+def _migrate_global_agent_history(
+    *,
+    mode: str,
+    cursor_user_dir: Path,
+    src: Path,
+    dst: Path,
+    src_workspace_id: str,
+    dst_workspace_id: str,
+    dst_storage_dir: Path,
+    unsafe_db: bool,
+    include_transcripts: bool,
+) -> None:
+    global_db = global_storage_dir(cursor_user_dir) / "state.vscdb"
+    if not global_db.exists():
+        info("No globalStorage state.vscdb; skipped agent history.")
+        return
+    workspace_db = dst_storage_dir / "state.vscdb"
+    kwargs = {
+        "global_db": global_db,
+        "src_workspace_id": src_workspace_id,
+        "dst_workspace_id": dst_workspace_id,
+        "src_folder": src,
+        "dst_folder": dst,
+        "unsafe_db": unsafe_db,
+        "workspace_db": workspace_db if workspace_db.exists() else None,
+        "projects_root": default_projects_root(),
+        "include_transcripts": include_transcripts,
+    }
+    if mode == "copy":
+        result = copy_agent_history(**kwargs)
+    else:
+        result = move_agent_history(**kwargs)
+    if result.header_count:
+        info(f"Migrated {result.header_count} agent chats -> {dst_workspace_id}")
+    if result.backup_path is not None:
+        info(f"Agent backup: {result.backup_path}")
 
 
 def _require_existing_workspace_storage_id(cursor_user_dir: Path, folder: Path) -> str:
