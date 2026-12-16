@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,12 +13,11 @@ from unittest.mock import patch
 
 from cursor_mover.agent_history import project_slug
 from cursor_mover.cli import main
-from cursor_mover.workspace_id import compute_folder_workspace_id
+from cursor_mover.workspace_id import compute_folder_workspace_id, folder_stat_salt
 from cursor_mover.workspace_uri import path_to_folder_uri
 
 # * Fraction 0.2725666 rounds to the next millisecond. Floor would keep 272.
 _BIRTH_SECONDS = 1796811231.2725666
-_ROUNDED_SALT = "1796811231273"
 
 
 class _BirthStat:
@@ -130,12 +130,7 @@ class CopyAgentWiringTest(unittest.TestCase):
             global_db = user / "globalStorage" / "state.vscdb"
             _init_global_db(global_db, composer_id=composer_id, workspace_id="src-ws")
 
-            # * Linux CI salts with the inode. Pin darwin so this checks the
-            # * macOS round-half-up id Cursor opens, on every runner.
-            with (
-                patch("cursor_mover.workspace_id.os.stat", _fake_stat),
-                patch("cursor_mover.workspace_id.sys.platform", "darwin"),
-            ):
+            with patch("cursor_mover.workspace_id.os.stat", _fake_stat):
                 code = main(
                     [
                         "--cursor-user-dir",
@@ -151,7 +146,14 @@ class CopyAgentWiringTest(unittest.TestCase):
                 self.assertEqual(code, 0)
                 ident = compute_folder_workspace_id(dst)
 
-            self.assertEqual(ident.stat_salt, _ROUNDED_SALT)
+            # * macOS rounds the fake birthtime. Windows floors it. Linux uses
+            # * the inode. Headers must sit on whichever id this OS would open.
+            expected_salt = folder_stat_salt(
+                platform=sys.platform,
+                inode=os.stat(dst).st_ino,
+                birth_seconds=_BIRTH_SECONDS,
+            )
+            self.assertEqual(ident.stat_salt, expected_salt)
             copied = _headers_for(global_db, ident.workspace_id)
             self.assertEqual(len(copied), 1)
             self.assertNotEqual(copied[0], composer_id)

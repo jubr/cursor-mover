@@ -442,6 +442,25 @@ class MoveAgentHistoryTest(unittest.TestCase):
                 workspace_id="src-ws",
                 value={"composerId": "11111111-1111-1111-1111-111111111111", "name": "n"},
             )
+            # * Windows shareMode=0 fails while any handle is open, including this process.
+            if sys.platform.startswith("win"):
+                held = db.open("rb")
+                try:
+                    with self.assertRaises(WorkspaceStorageLockedError):
+                        copy_agent_history(
+                            global_db=db,
+                            src_workspace_id="src-ws",
+                            dst_workspace_id="dst-ws",
+                            src_folder=Path("/src"),
+                            dst_folder=Path("/dst"),
+                        )
+                finally:
+                    held.close()
+                self.assertEqual(len(_headers(db)), 1)
+                self.assertEqual(_headers(db)[0]["workspaceId"], "src-ws")
+                self.assertEqual(list(db.parent.glob("*.agent-backup-*")), [])
+                return
+
             # * fcntl locks are per-process, so another process has to hold the lock.
             holder = subprocess.Popen(
                 [

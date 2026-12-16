@@ -42,6 +42,7 @@ class CopyingTest(unittest.TestCase):
             dst_files = sum(len(files) for _, _, files in os.walk(dst))
             self.assertEqual(dst_files, 2)
 
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "Windows has no AF_UNIX sockets")
     def test_copy_skips_unix_socket_and_keeps_regular_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
