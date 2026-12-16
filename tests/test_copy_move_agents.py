@@ -130,7 +130,12 @@ class CopyAgentWiringTest(unittest.TestCase):
             global_db = user / "globalStorage" / "state.vscdb"
             _init_global_db(global_db, composer_id=composer_id, workspace_id="src-ws")
 
-            with patch("cursor_mover.workspace_id.os.stat", _fake_stat):
+            # * Linux CI salts with the inode. Pin darwin so this checks the
+            # * macOS round-half-up id Cursor opens, on every runner.
+            with (
+                patch("cursor_mover.workspace_id.os.stat", _fake_stat),
+                patch("cursor_mover.workspace_id.sys.platform", "darwin"),
+            ):
                 code = main(
                     [
                         "--cursor-user-dir",
