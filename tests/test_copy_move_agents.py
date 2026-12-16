@@ -39,6 +39,21 @@ def _fake_stat(path, *args, **kwargs):
     return _BirthStat(_REAL_STAT(path, *args, **kwargs), _BIRTH_SECONDS)
 
 
+def _fake_stat_pinned_inode(inode: int):
+    """Birthtime fake whose inode stays put across an overwrite recreate.
+
+    Linux workspace ids use the inode. `--overwrite-dst` deletes the folder, and
+    the replacement directory can get a new inode.
+    """
+
+    def _stat(path, *args, **kwargs):
+        result = _fake_stat(path, *args, **kwargs)
+        result.st_ino = inode
+        return result
+
+    return _stat
+
+
 def _init_global_db(path: Path, *, composer_id: str, workspace_id: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(path)
@@ -171,7 +186,10 @@ class CopyAgentWiringTest(unittest.TestCase):
             user = tmp / "Cursor" / "User"
             composer_id = "11111111-1111-1111-1111-111111111111"
             _init_storage(user / "workspaceStorage" / "src-ws", src)
-            with patch("cursor_mover.workspace_id.os.stat", _fake_stat):
+            with patch(
+                "cursor_mover.workspace_id.os.stat",
+                _fake_stat_pinned_inode(os.stat(dst).st_ino),
+            ):
                 dst_id = compute_folder_workspace_id(dst).workspace_id
                 _init_storage(
                     user / "workspaceStorage" / dst_id,
@@ -219,7 +237,10 @@ class CopyAgentWiringTest(unittest.TestCase):
             user = tmp / "Cursor" / "User"
             composer_id = "11111111-1111-1111-1111-111111111111"
             _init_storage(user / "workspaceStorage" / "src-ws", src)
-            with patch("cursor_mover.workspace_id.os.stat", _fake_stat):
+            with patch(
+                "cursor_mover.workspace_id.os.stat",
+                _fake_stat_pinned_inode(os.stat(dst).st_ino),
+            ):
                 dst_id = compute_folder_workspace_id(dst).workspace_id
                 _init_storage(user / "workspaceStorage" / dst_id, dst)
                 global_db = user / "globalStorage" / "state.vscdb"
